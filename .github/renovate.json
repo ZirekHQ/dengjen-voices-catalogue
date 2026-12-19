@@ -2,5 +2,14 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "github>austek/renovate-config"
+  ],
+  "packageRules": [
+    {
+      "description": "The workflows publish the signed voice list, so a person merges every change to them.",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "automerge": false
+    }
   ]
 }

@@ -3,8 +3,7 @@
 The signed list of [Piper voices](https://huggingface.co/rhasspy/piper-voices) that
 [Dengjen](https://github.com/ZirekHQ/dengjen) downloads.
 
-**Status: not in use yet.** The public keys, the signature and the first release do not exist yet, and no
-released Dengjen version reads this list. The rest of this page describes how it works after that.
+**Status:** the list is signed and released, but no released Dengjen version reads it yet.
 
 Dengjen reads the list from the latest release:
 

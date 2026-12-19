@@ -1,0 +1,4 @@
+# The signature covers the exact bytes, so git must not change line endings.
+voices.json -text
+voices.json.minisig -text
+*.pub -text

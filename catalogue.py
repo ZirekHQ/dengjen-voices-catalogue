@@ -2,7 +2,7 @@
 """Builds and checks the voice list that Dengjen downloads.
 
     catalogue.py update --summary FILE   rewrite voices.json from Piper's newest revision
-    catalogue.py check                   check the format, every path and every digest field
+    catalogue.py check                   check the format, every path, digest field and phoneme type
     catalogue.py check --source          also compare every file with Hugging Face's records
 """
 
@@ -28,6 +28,7 @@ MAX_SEGMENT_BYTES = 255
 DEVICE_NAME = re.compile(r"(CON|PRN|AUX|NUL|(COM|LPT)[1-9])", re.IGNORECASE)
 REVISION = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+PHONEME_TYPE = re.compile(r"[a-z0-9_-]{1,32}")
 
 
 class CatalogueError(Exception):
@@ -69,39 +70,74 @@ def download(revision: str, path: str) -> bytes:
 # Build
 
 
-def small_file_sha256(revision: str, path: str, expected: dict) -> str:
+def small_file(revision: str, path: str, expected: dict) -> bytes:
     """Downloads a file that has no SHA-256 record and checks it against Piper's list."""
     body = download(revision, path)
     if len(body) != expected["size_bytes"]:
         raise CatalogueError(f"{path}: the downloaded size differs from Piper's list")
     if hashlib.md5(body, usedforsecurity=False).hexdigest() != expected["md5_digest"]:
         raise CatalogueError(f"{path}: the MD5 differs from Piper's list")
-    return hashlib.sha256(body).hexdigest()
+    return body
 
 
-def pinned_file(revision: str, path: str, expected: dict, records: dict) -> dict:
+def large_config(revision: str, path: str, digest: str) -> bytes:
+    """Downloads a config that has a SHA-256 record and checks it against that record."""
+    body = download(revision, path)
+    if hashlib.sha256(body).hexdigest() != digest:
+        raise CatalogueError(f"{path}: the SHA-256 differs from Hugging Face's record")
+    return body
+
+
+def phoneme_type(path: str, body: bytes) -> str:
+    """The phoneme type that a voice's config names, or `espeak` when it names none."""
+    try:
+        config = json.loads(body)
+    except (ValueError, RecursionError):
+        config = None
+    if not isinstance(config, dict):
+        raise CatalogueError(f"{path}: the config is not a JSON object")
+    value = config.get("phoneme_type")
+    if value is None:
+        return "espeak"
+    if not phoneme_type_ok(value):
+        raise CatalogueError(f"{path}: the phoneme type is not valid: {value!r}")
+    return value
+
+
+def pinned_file(revision: str, path: str, expected: dict, records: dict) -> tuple[dict, str]:
+    """The file's list entry, and a config's phoneme type or an empty string."""
     record = records.get(path)
     if record is None:
         raise CatalogueError(f"{path}: in Piper's list but not in the repository")
     if record["size"] != expected["size_bytes"]:
         raise CatalogueError(f"{path}: the recorded size differs from Piper's list")
-    large = record.get("lfs")
-    digest = large["oid"] if large else small_file_sha256(revision, path, expected)
-    return {"size_bytes": expected["size_bytes"], "sha256_digest": digest}
+    is_config = path.endswith(".onnx.json")
+    if large := record.get("lfs"):
+        digest = large["oid"]
+        body = large_config(revision, path, digest) if is_config else b""
+    else:
+        body = small_file(revision, path, expected)
+        digest = hashlib.sha256(body).hexdigest()
+    entry = {"size_bytes": expected["size_bytes"], "sha256_digest": digest}
+    return entry, phoneme_type(path, body) if is_config else ""
+
+
+def pinned_voice(revision: str, key: str, voice: dict, by_path: dict) -> dict:
+    """The voice with pinned files, and with the phoneme type when it has a config."""
+    files = {f"{revision}/{path}": by_path[path][0] for path in voice["files"]}
+    types = [by_path[p][1] for p in voice["files"] if p.rsplit("/", 1)[-1] == f"{key}.onnx.json"]
+    return voice | {"files": files} | ({"phoneme_type": types[0]} if types else {})
 
 
 def build(revision: str) -> dict:
-    """Piper's list at `revision`, with the revision in each path and SHA-256 digests."""
+    """Piper's list at `revision`, with revisions, SHA-256 digests and phoneme types."""
     piper = json.loads(download(revision, "voices.json"))
     records = file_records(revision)
     files = {path: entry for voice in piper.values() for path, entry in voice["files"].items()}
     with ThreadPoolExecutor(max_workers=8) as pool:
         pinned = pool.map(lambda item: pinned_file(revision, *item, records), files.items())
         by_path = dict(zip(files, pinned, strict=True))
-    return {
-        key: voice | {"files": {f"{revision}/{path}": by_path[path] for path in voice["files"]}}
-        for key, voice in piper.items()
-    }
+    return {key: pinned_voice(revision, key, voice, by_path) for key, voice in piper.items()}
 
 
 def encode(voices: dict) -> bytes:
@@ -109,6 +145,10 @@ def encode(voices: dict) -> bytes:
 
 
 # Check
+
+
+def phoneme_type_ok(value: object) -> bool:
+    return isinstance(value, str) and PHONEME_TYPE.fullmatch(value) is not None
 
 
 def segment_ok(segment: str) -> bool:
@@ -142,6 +182,7 @@ def voice_problems(key: str, voice: dict) -> list[str]:
         "the inner key differs": voice.get("key") == key,
         "the model or its config is missing": {f"{key}.onnx", f"{key}.onnx.json"} <= set(names),
         "two files have the same name": len({n.lower() for n in names}) == len(names),
+        "the phoneme type is missing or not valid": phoneme_type_ok(voice.get("phoneme_type")),
     }
     found = [f"{key}: {problem}" for problem, passed in checks.items() if not passed]
     return found + [p for path, entry in files.items() for p in file_problems(path, entry)]
@@ -196,7 +237,8 @@ def summary(old: dict, new: dict) -> str:
 def update(summary_path: Path) -> None:
     old = json.loads(LIST_PATH.read_bytes()) if LIST_PATH.exists() else {}
     revision = newest_revision()
-    if revisions(old) == {revision}:
+    complete = all(phoneme_type_ok(voice.get("phoneme_type")) for voice in old.values())
+    if complete and revisions(old) == {revision}:
         print(f"already at {revision}")
         return
     new = build(revision)

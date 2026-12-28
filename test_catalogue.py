@@ -15,23 +15,31 @@ import catalogue
 OLD, NEW = "a" * 40, "b" * 40
 CONFIG = b'{"audio": 1}'
 MODEL_SHA = "c" * 64
+INVALID_PHONEME_TYPES = [5, "", "Rules", "a" * 33]
 
 
-def piper_list():
+def piper_list(config=CONFIG):
     """Piper's own format: MD5 digests and paths without a revision."""
-    config = {"size_bytes": len(CONFIG), "md5_digest": hashlib.md5(CONFIG).hexdigest()}
     files = {
         "ku/ku.onnx": {"size_bytes": 9, "md5_digest": "0" * 32},
-        "ku/ku.onnx.json": config,
+        "ku/ku.onnx.json": {
+            "size_bytes": len(config),
+            "md5_digest": hashlib.md5(config).hexdigest(),
+        },
     }
     return {"ku": {"key": "ku", "name": "x", "quality": "medium", "files": files}}
 
 
-def records():
+def records(config=CONFIG):
     return {
         "ku/ku.onnx": {"size": 9, "lfs": {"oid": MODEL_SHA}},
-        "ku/ku.onnx.json": {"size": len(CONFIG)},
+        "ku/ku.onnx.json": {"size": len(config)},
     }
+
+
+def answers_with(config):
+    """Answers in which Piper's list, the file records and the download agree on `config`."""
+    return {"piper": piper_list(config), "found": records(config), "config": config}
 
 
 def hugging_face(piper=None, found=None, config=CONFIG):
@@ -87,6 +95,45 @@ class Build(unittest.TestCase):
         self.assert_refused("the MD5 differs", config=CONFIG.swapcase())
         self.assert_refused("the downloaded size differs", config=CONFIG + b" ")
 
+    def test_copies_the_phoneme_type_from_the_config(self):
+        with hugging_face(**answers_with(b'{"phoneme_type": "rules"}')):
+            self.assertEqual(catalogue.build(OLD)["ku"]["phoneme_type"], "rules")
+
+    def test_a_config_without_a_phoneme_type_is_espeak(self):
+        self.assertEqual(pinned()["ku"]["phoneme_type"], "espeak")
+        with hugging_face(**answers_with(b'{"phoneme_type": null}')):
+            self.assertEqual(catalogue.build(OLD)["ku"]["phoneme_type"], "espeak")
+
+    def test_refuses_an_invalid_phoneme_type_in_a_config(self):
+        for value in INVALID_PHONEME_TYPES:
+            with self.subTest(value):
+                config = json.dumps({"phoneme_type": value}).encode()
+                self.assert_refused(
+                    "ku/ku.onnx.json: the phoneme type is not valid", **answers_with(config)
+                )
+
+    def test_refuses_a_config_that_is_not_a_json_object(self):
+        for config in [b"[]", b"{", b"\xff", b"[" * 200_000]:
+            with self.subTest(config[:9]):
+                self.assert_refused(
+                    "ku/ku.onnx.json: the config is not a JSON object", **answers_with(config)
+                )
+
+    def test_uses_only_the_config_named_after_the_voice(self):
+        types = {"ku/a.onnx.json": "rules", "ku/ku.onnx.json": "pinyin", "ku/z.json": ""}
+        by_path = {path: ({}, name) for path, name in types.items()}
+        voice = catalogue.pinned_voice(OLD, "ku", {"files": types}, by_path)
+        self.assertEqual(voice["phoneme_type"], "pinyin")
+
+    def test_checks_a_config_with_a_recorded_sha256(self):
+        config = b'{"phoneme_type": "rules"}'
+        large = {"size": len(config), "lfs": {"oid": hashlib.sha256(config).hexdigest()}}
+        answers = answers_with(config) | {"found": records() | {"ku/ku.onnx.json": large}}
+        with hugging_face(**answers):
+            self.assertEqual(catalogue.build(OLD)["ku"]["phoneme_type"], "rules")
+        other = answers | {"config": config.replace(b"rules", b"RULES")}
+        self.assert_refused("ku/ku.onnx.json: the SHA-256 differs", **other)
+
     def test_follows_the_pages_of_the_file_list_on_the_same_host_only(self):
         pages = [(b'[{"type":"file","path":"a"}]', f"{catalogue.HOST}/api/2"), (b"[]", "")]
         with mock.patch.object(catalogue, "fetch", side_effect=pages) as fetch:
@@ -133,6 +180,23 @@ class Check(unittest.TestCase):
         voices = pinned()
         voices["ku"]["files"] = {}
         self.assertEqual(problems(voices), ["ku: the model or its config is missing"])
+
+    def test_reports_a_missing_or_invalid_phoneme_type(self):
+        for value in [None, *INVALID_PHONEME_TYPES]:
+            with self.subTest(value):
+                voices = pinned()
+                voices["ku"]["phoneme_type"] = value
+                self.assertEqual(problems(voices), ["ku: the phoneme type is missing or not valid"])
+        voices = pinned()
+        voices["ku"].pop("phoneme_type", None)
+        self.assertEqual(problems(voices), ["ku: the phoneme type is missing or not valid"])
+
+    def test_accepts_every_allowed_phoneme_type_character(self):
+        for value in ["a" * 32, "x_1-y"]:
+            with self.subTest(value):
+                voices = pinned()
+                voices["ku"]["phoneme_type"] = value
+                self.assertEqual(problems(voices), [])
 
     def test_reports_names_that_differ_only_in_case(self):
         voices = pinned()
@@ -191,6 +255,30 @@ class Update(unittest.TestCase):
         self.assertEqual(catalogue.revisions(json.loads(self.list.read_bytes())), {NEW})
         expected = f"Piper revision: `{NEW}`\n\n### Changed (1)\n\n- `ku`\n"
         self.assertEqual(self.summary.read_text(), expected)
+
+    def test_rebuilds_a_list_without_phoneme_types_at_the_same_revision(self):
+        with hugging_face():
+            voices = catalogue.build(NEW)
+        voices["ku"].pop("phoneme_type", None)
+        self.list.write_bytes(catalogue.encode(voices))
+        self.update()
+        self.assertEqual(json.loads(self.list.read_bytes())["ku"].get("phoneme_type"), "espeak")
+
+    def test_rebuilds_a_list_when_one_phoneme_type_is_missing_or_invalid(self):
+        for value in [None, *INVALID_PHONEME_TYPES]:
+            with self.subTest(value), hugging_face():
+                voices = catalogue.build(NEW)
+                voices["tr"] = voices["ku"] | {"phoneme_type": value}
+                self.list.write_bytes(catalogue.encode(voices))
+                self.update()
+                self.assertEqual(json.loads(self.list.read_bytes()), catalogue.build(NEW))
+
+    def test_keeps_a_complete_list_at_the_same_revision_without_a_rebuild(self):
+        with hugging_face():
+            self.list.write_bytes(catalogue.encode(catalogue.build(NEW)))
+        with mock.patch.object(catalogue, "build") as build:
+            self.update()
+        build.assert_not_called()
 
     def test_lists_added_and_removed_voices(self):
         old, new = {"a": pinned()["ku"]}, {"b": pinned()["ku"]}

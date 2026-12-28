@@ -7,7 +7,7 @@ The signed list of [Piper voices](https://huggingface.co/rhasspy/piper-voices) t
 
 Dengjen reads the list from the latest release:
 
-- `voices.json`: Piper's list with two changes. Each file path starts with the `piper-voices` revision it was read at, and each file has a SHA-256 digest instead of an MD5 digest.
+- `voices.json`: Piper's list with three changes. Each file path starts with the `piper-voices` revision it was read at. Each file has a SHA-256 digest instead of an MD5 digest. Each voice has the `phoneme_type` that its config names, or `espeak` when the config names none.
 - `voices.json.minisig`: the [minisign](https://jedisct1.github.io/minisign/) signature of `voices.json`.
 
 Dengjen accepts the list only when one of two public keys signed it. `keys/` holds the same two keys.
@@ -22,7 +22,7 @@ Dengjen accepts the list only when one of two public keys signed it. `keys/` hol
 ## Commands
 
 ```sh
-python3 catalogue.py check            # format, paths and digest fields
+python3 catalogue.py check            # format, paths, digests and phoneme types
 python3 catalogue.py check --source   # also compare with Hugging Face
 python3 -m unittest                   # tests of the script
 ./verify-signature.sh                 # needs minisign
